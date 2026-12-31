@@ -1,11 +1,17 @@
-"""Tashkīl (ajout des harakat) via un LLM Mistral en chat completions.
+"""Tashkīl (ajout des harakat) via mistral-5-flash (chat completions).
 
-Prompt strict : le modèle doit uniquement ajouter les harakat, sans toucher
-aux lettres. La réponse est acceptée telle quelle.
+Le modèle répond parfois avec content=[{'type':'thinking',...}] SANS partie
+'text' : on ne garde que les parties 'text' (jamais le thinking), on retry
+en cas de réponse vide, et en dernier recours on retourne le texte brut —
+aucune bulle ne doit jamais être perdue.
 """
 from __future__ import annotations
 
+import logging
+
 from .client import API_BASE, ApiError, auth_headers, post_json_with_retry
+
+log = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are an expert in Modern Standard Arabic (fus'ha / العربية الفصحى).
 
@@ -13,11 +19,12 @@ Your task: add the FULL tashkīl (every ḥaraka: fatḥa َ, ḍamma ُ, kasra 
 shadda ّ, tanwīn ً ٌ ٍ — including the final grammatical case ending / iʿrāb) to the
 Arabic text provided by the user.
 
-Rules:
+IMPORTANT:
+- Do NOT think, do NOT reason, do NOT add any commentary, explanation, blabla,
+  markdown or code fences.
 - Do NOT change, add, remove or reorder any letter of the input.
-- Do NOT translate, correct, normalize, summarize or explain anything.
-- Do NOT add commentary, quotes, markdown or code fences.
-- Reply with ONLY the fully diacritized text, nothing else.
+- Do NOT translate or summarize.
+- Reply with ONLY the fully diacritized text — nothing else, no preamble, no quotes.
 
 Example:
 Input: السلام عليكم
@@ -27,9 +34,12 @@ Example:
 Input: بسم الله الرحمن الرحيم
 Output: بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ"""
 
+MAX_ATTEMPTS = 5
+
 
 def _extract_content(message: dict) -> str:
-    """Normalise message['content'] : chaîne, ou liste de parties texte."""
+    """content peut être une chaîne ou une liste de parties ; on ne garde
+    que les parties 'text' (jamais le 'thinking')."""
     content = message.get("content")
     if isinstance(content, str):
         return content
@@ -45,8 +55,7 @@ def _extract_content(message: dict) -> str:
 
 
 def _clean_formatting(text: str) -> str:
-    """Retire uniquement d'éventuelles fences markdown (formatage de sortie,
-    pas une vérification du contenu arabe)."""
+    """Retire uniquement d'éventuelles fences markdown (formatage de sortie)."""
     out = text.strip()
     if out.startswith("```"):
         lines = [ln for ln in out.splitlines() if not ln.strip().startswith("```")]
@@ -55,7 +64,12 @@ def _clean_formatting(text: str) -> str:
 
 
 def diacritize(api_key: str, model: str, text: str) -> str:
-    """Ajoute les harakat au texte arabe donné. Réponse acceptée telle quelle."""
+    """Ajoute les harakat au texte arabe.
+
+    max_tokens couvre thinking + réponse : on prend une marge large, on double
+    si finish_reason=length (réponse tronquée), on retry si la réponse est vide
+    ou anormalement courte. Dernier recours : le texte brut (jamais de perte).
+    """
     if not text.strip():
         return text
     payload = {
@@ -64,8 +78,10 @@ def diacritize(api_key: str, model: str, text: str) -> str:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": text},
         ],
-        "max_tokens": min(8192, max(512, len(text) * 3)),
     }
+    # La famille Mistral 5 refuse "temperature" (contrôlée par reasoning_effort) :
+    # on envoie reasoning_effort=low (le plus déterministe). Les autres modèles
+    # reçoivent temperature=0. En cas de 400 sur temperature, on bascule.
     if model.startswith("mistral-5"):
         payload["reasoning_effort"] = "low"
     else:
@@ -73,14 +89,35 @@ def diacritize(api_key: str, model: str, text: str) -> str:
 
     url = f"{API_BASE}/chat/completions"
     headers = auth_headers(api_key)
-    try:
-        data = post_json_with_retry(url, headers=headers, payload=payload, timeout=300)
-    except ApiError as exc:
-        if exc.status_code == 400 and "temperature" in str(exc):
-            payload.pop("temperature", None)
-            payload["reasoning_effort"] = "low"
+    # Marge généreuse pour le bloc 'thinking' : le texte diacritisé fait ~1,5x
+    # le brut en caractères, plus ~4096 tokens de marge pour le reasoning.
+    max_tokens = min(32768, max(2048, len(text) * 4 + 4096))
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        payload["max_tokens"] = max_tokens
+        try:
             data = post_json_with_retry(url, headers=headers, payload=payload, timeout=300)
-        else:
-            raise
-    choice = _extract_content(data["choices"][0]["message"])
-    return _clean_formatting(choice)
+        except ApiError as exc:
+            if exc.status_code == 400 and "temperature" in str(exc):
+                payload.pop("temperature", None)
+                payload["reasoning_effort"] = "low"
+                data = post_json_with_retry(url, headers=headers, payload=payload, timeout=300)
+            else:
+                raise
+        choice = data["choices"][0]
+        out = _clean_formatting(_extract_content(choice.get("message", {})))
+        finish = choice.get("finish_reason")
+        # Réponse complète si : texte présent, pas tronquée (finish_reason),
+        # et longueur cohérente (>= 50 % du brut — un diacritisé complet fait ~140 %)
+        if out and finish != "length" and len(out) >= 0.5 * len(text):
+            return out
+        if attempt < MAX_ATTEMPTS:
+            if finish == "length":
+                max_tokens = min(32768, max_tokens * 2)
+                log.warning("tashkīl: finish_reason=length → max_tokens x2 = %d (essai %d/%d)",
+                            max_tokens, attempt, MAX_ATTEMPTS)
+            else:
+                log.warning("tashkīl: réponse vide ou tronquée (essai %d/%d), retry...",
+                            attempt, MAX_ATTEMPTS)
+    log.warning("tashkīl: échec après %d essais → fallback sur le texte brut", MAX_ATTEMPTS)
+    return text

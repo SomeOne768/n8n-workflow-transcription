@@ -39,14 +39,17 @@ python transcribe.py episode01.mkv --segment-min 5 --workers 8
 python transcribe.py episode01.mkv --mock     # test du pipeline sans clé API
 ```
 
-Sorties dans `out/<nom_video>/` :
+Sorties dans `out/<nom_video>/` — **chaque étape est sauvegardée à part**, aucun
+fichier de résultat n'est modifié après coup (reprise granulaire après un crash) :
 
-| Fichier | Description |
+| Fichier / dossier | Description |
 |---|---|
-| `<nom>.srt` | sous-titres finaux, **avec harakat**, synchronisés |
+| `asr/asr_XXX.json` | étape Voxtral : transcription + timestamps par tranche |
+| `tashkeel/tk_XXX_YYYY.txt` | étape LLM : texte diacritisé par segment |
+| `<nom>.srt` | sous-titres finaux, **avec harakat**, écrits une seule fois à la fin |
 | `<nom>.txt` | transcript complet (texte diacritisé) |
 | `<nom>.segments.json` | segments bruts + diacritisés + timestamps (debug) |
-| `.cache/` | résultats intermédiaires (permet de reprendre après un crash) |
+| `work/` | WAV intermédiaires (supprimés sauf `--keep-audio`) |
 
 ## Options
 
@@ -60,6 +63,9 @@ Sorties dans `out/<nom_video>/` :
 | `--language` | `ar` | langue de l'audio |
 | `--keep-audio` | off | conserve les WAV intermédiaires |
 | `--mock` | off | simule les appels API (test hors-ligne) |
+
+> En cas de crash, relance la même commande : `asr/` et `tashkeel/` servent de
+> cache, seules les étapes manquantes sont recalculées.
 
 ## Lecture des sous-titres
 

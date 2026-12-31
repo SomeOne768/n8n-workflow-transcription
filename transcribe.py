@@ -4,9 +4,16 @@
 Pipeline :
   1. ffmpeg extrait l'audio (WAV 16 kHz mono)
   2. ffmpeg découpe en tranches de --segment-min minutes (défaut 10)
-  3. chaque tranche est transcrite par Voxtral (API Mistral, timestamps par segment)
-  4. chaque segment de texte est diacritisé (tashkīl) par un LLM Mistral
-  5. fusion en un seul fichier .srt (offsets cumulés des durées ffprobe)
+  3. chaque tranche est transcrite par Voxtral (API Mistral)
+       -> sauvegardé dans out/<nom>/asr/asr_XXX.json
+  4. chaque segment de texte est diacritisé (tashkīl) par mistral-5-flash
+       -> sauvegardé dans out/<nom>/tashkeel/tk_XXX_YYYY.txt
+  5. assemblage final, écrit UNE SEULE FOIS à la fin :
+       -> out/<nom>/<nom>.srt / .txt / .segments.json
+
+Chaque étape a sa propre sauvegarde : en cas de crash, on relance la même
+commande et seules les étapes manquantes sont recalculées. Aucun fichier de
+résultat n'est modifié après coup.
 
 Usage :
   python transcribe.py episode.mkv --segment-min 10
@@ -16,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import shutil
 import sys
@@ -33,6 +41,9 @@ from pipeline.audio import (
 )
 from pipeline.srt import build_srt, fix_overlaps
 from pipeline.tashkeel import diacritize
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+log = logging.getLogger("transcribe")
 
 MOCK_TEXTS = [
     "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
@@ -71,7 +82,7 @@ def parse_args() -> argparse.Namespace:
                    help="modèle LLM pour le tashkīl (défaut: mistral-5-flash)")
     p.add_argument("--language", default="ar", help="langue audio (défaut: ar)")
     p.add_argument("--keep-audio", action="store_true",
-                   help="conserve les fichiers WAV intermédiaires")
+                   help="conserve les fichiers WAV intermédiaires (out/<nom>/work/)")
     p.add_argument("--mock", action="store_true",
                    help="simule les appels API (test du pipeline hors-ligne, sans clé)")
     return p.parse_args()
@@ -93,10 +104,12 @@ def main() -> None:
     except AudioError as exc:
         sys.exit(f"❌ {exc}")
 
+    # Chaque étape a son propre dossier de sauvegarde (reprise granulaire) ----
     out_dir = Path(args.out) / video.stem
-    cache_dir = out_dir / ".cache"
-    work_dir = out_dir / "work"
-    for d in (out_dir, cache_dir, work_dir):
+    asr_dir = out_dir / "asr"        # étape 3 : sortie Voxtral par tranche
+    tk_dir = out_dir / "tashkeel"    # étape 4 : sortie LLM par segment
+    work_dir = out_dir / "work"      # WAV intermédiaires (ffmpeg)
+    for d in (asr_dir, tk_dir, work_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     # 1. Extraction audio -------------------------------------------------
@@ -117,12 +130,12 @@ def main() -> None:
     print(f"      {len(chunks)} tranche(s) : "
           + ", ".join(f"{c.duration / 60:.1f} min" for c in chunks))
 
-    # 3. Transcription ASR (parallèle, avec cache) ---------------------------
-    print(f"[3/4] Transcription ASR ({args.asr_model}) ...")
+    # 3. Transcription ASR (parallèle, sauvegarde dans asr/) ---------------
+    print(f"[3/4] Transcription ASR ({args.asr_model}) -> {asr_dir.name}/ ...")
     chunk_segments: dict[int, list[TranscriptSegment]] = {}
 
     def do_asr(ci: int, chunk) -> tuple[int, list[TranscriptSegment]]:
-        cache = cache_dir / f"asr_{ci:03d}.json"
+        cache = asr_dir / f"asr_{ci:03d}.json"
         if cache.is_file():
             data = json.loads(cache.read_text(encoding="utf-8"))
             return ci, [TranscriptSegment(**s) for s in data]
@@ -155,18 +168,22 @@ def main() -> None:
         for j, seg in enumerate(chunk_segments[ci]):
             tasks.append((ci, j, offset + seg.start, offset + seg.end, seg.text))
 
-    # 4. Tashkīl (parallèle, avec cache) + fusion SRT ----------------------
-    print(f"[4/4] Tashkīl ({args.tashkeel_model}) sur {len(tasks)} segment(s) ...")
+    # 4. Tashkīl (parallèle, sauvegarde dans tashkeel/) ----------------------
+    print(f"[4/4] Tashkīl ({args.tashkeel_model}) -> {tk_dir.name}/ sur {len(tasks)} segment(s) ...")
 
     def do_tashkeel(task) -> dict:
         ci, j, gs, ge, text = task
-        cache = cache_dir / f"tk_{ci:03d}_{j:04d}.txt"
+        cache = tk_dir / f"tk_{ci:03d}_{j:04d}.txt"
         if cache.is_file():
             out_text = cache.read_text(encoding="utf-8")
         elif args.mock:
             out_text = text
         else:
             out_text = diacritize(api_key, args.tashkeel_model, text)
+        # Filet de sécurité : jamais de bulle vide -> on garde le texte brut
+        if not out_text.strip() and text.strip():
+            log.warning("segment %03d/%04d vide après tashkīl → texte brut conservé", ci, j)
+            out_text = text
         cache.write_text(out_text, encoding="utf-8")
         return {"start": gs, "end": ge, "text": out_text, "raw": text}
 
@@ -180,6 +197,7 @@ def main() -> None:
             if done % 25 == 0 or done == len(tasks):
                 print(f"      {done}/{len(tasks)} segment(s) diacritisés")
 
+    # 5. Assemblage final (écrit une seule fois) -------------------------------
     entries.sort(key=lambda e: e["start"])
     fix_overlaps(entries)
 
@@ -195,10 +213,13 @@ def main() -> None:
     if not args.keep_audio:
         shutil.rmtree(work_dir, ignore_errors=True)
 
-    print(f"✅ Terminé en {len(entries)} bulles SRT")
-    print(f"   SRT    : {srt_path}")
-    print(f"   TXT    : {txt_path}")
-    print(f"   DEBUG  : {json_path}")
+    vides = sum(1 for e in entries if not e["text"].strip())
+    print(f"✅ Terminé : {len(entries)} bulles SRT ({vides} vide(s))")
+    print(f"   asr       : {asr_dir}/")
+    print(f"   tashkeel  : {tk_dir}/")
+    print(f"   SRT       : {srt_path}")
+    print(f"   TXT       : {txt_path}")
+    print(f"   DEBUG     : {json_path}")
     print("   → lis la vidéo dans VLC/mpv avec le .srt à côté (même nom).")
 
 
