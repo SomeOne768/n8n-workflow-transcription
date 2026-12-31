@@ -1,0 +1,68 @@
+# Transcription vidéo → SRT arabe avec tashkīl (harakates)
+
+Pipeline local en Python : à partir d'une vidéo (épisode de série en arabe MSA),
+produit **un seul fichier `.srt` avec harakat**, prêt à être lu dans VLC/mpv
+à côté de la vidéo originale.
+
+## Pipeline
+
+```
+vidéo → ffmpeg : audio WAV 16 kHz mono
+      → ffmpeg : tranches de X min (défaut 10, configurable)
+      → Voxtral Small Transcribe 3.1 (API Mistral) par tranche, en parallèle
+        → segments avec timestamps (verbose_json, language=ar)
+      → mistral-5-flash : tashkīl de chaque segment
+        (prompt strict « ajoute tous les harakat, ne change aucune lettre »,
+         réponse acceptée telle quelle)
+      → fusion : offset cumulé des durées ffprobe → un seul .srt
+```
+
+## Prérequis
+
+- Python ≥ 3.11 + `pip install -r requirements.txt`
+- `ffmpeg` et `ffprobe` installés sur la machine
+- Une clé API Mistral (variable `MISTRAL_API_KEY`)
+
+## Installation
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env   # puis mets ta MISTRAL_API_KEY dans .env
+```
+
+## Usage
+
+```bash
+python transcribe.py episode01.mkv
+python transcribe.py episode01.mkv --segment-min 5 --workers 8
+python transcribe.py episode01.mkv --mock     # test du pipeline sans clé API
+```
+
+Sorties dans `out/<nom_video>/` :
+
+| Fichier | Description |
+|---|---|
+| `<nom>.srt` | sous-titres finaux, **avec harakat**, synchronisés |
+| `<nom>.txt` | transcript complet (texte diacritisé) |
+| `<nom>.segments.json` | segments bruts + diacritisés + timestamps (debug) |
+| `.cache/` | résultats intermédiaires (permet de reprendre après un crash) |
+
+## Options
+
+| Option | Défaut | Description |
+|---|---|---|
+| `--segment-min` | `10` | durée des tranches audio en minutes |
+| `--workers` | `4` | nombre d'appels API en parallèle |
+| `--out` | `out` | dossier de sortie |
+| `--asr-model` | `voxtral-small-transcribe-3-1` | modèle de transcription |
+| `--tashkeel-model` | `mistral-5-flash` | modèle LLM pour le tashkīl |
+| `--language` | `ar` | langue de l'audio |
+| `--keep-audio` | off | conserve les WAV intermédiaires |
+| `--mock` | off | simule les appels API (test hors-ligne) |
+
+## Lecture des sous-titres
+
+Renomme ou place le `.srt` à côté de la vidéo avec le **même nom de base**
+(ex: `episode01.mkv` + `episode01.srt`), puis ouvre la vidéo dans VLC ou mpv :
+les sous-titres se chargent automatiquement.
