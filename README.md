@@ -66,3 +66,28 @@ Sorties dans `out/<nom_video>/` :
 Renomme ou place le `.srt` à côté de la vidéo avec le **même nom de base**
 (ex: `episode01.mkv` + `episode01.srt`), puis ouvre la vidéo dans VLC ou mpv :
 les sous-titres se chargent automatiquement.
+
+## Avec le Makefile
+
+```bash
+make transcript FILE=episode.mp4                          # vidéo -> SRT avec harakat
+make transcript FILE=episode.mp4 SEGMENT_MIN=5 WORKERS=8 # options
+make enhance_transcription FILE=episode.mp4               # améliore le SRT (étape à part)
+```
+
+`enhance_transcription` produit `out/episode/episode.enhanced.srt`.
+
+## Améliorer un SRT existant (commande à part)
+
+`enhance.py` fonctionne sur n'importe quel `.srt` déjà produit (ou un autre) :
+
+```bash
+.venv/bin/python enhance.py out/episode/episode.srt
+# -> out/episode/episode.enhanced.srt
+.venv/bin/python enhance.py out/episode/episode.srt --in-place   # réécrit l'original
+```
+
+Règles appliquées : suppression des bulles vides, fusion des bulles séparées de
+moins de 0,4 s, durée minimale 1,2 s / maximale 7 s par bulle, découpe des longues
+bulles **sur la ponctuation** (jamais au milieu d'un mot si possible), lignes de
+max 42 caractères.
