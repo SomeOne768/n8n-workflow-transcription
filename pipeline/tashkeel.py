@@ -5,7 +5,7 @@ aux lettres. La réponse est acceptée telle quelle.
 """
 from __future__ import annotations
 
-from .client import API_BASE, auth_headers, post_json_with_retry
+from .client import API_BASE, ApiError, auth_headers, post_json_with_retry
 
 SYSTEM_PROMPT = """You are an expert in Modern Standard Arabic (fus'ha / العربية الفصحى).
 
@@ -28,6 +28,22 @@ Input: بسم الله الرحمن الرحيم
 Output: بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ"""
 
 
+def _extract_content(message: dict) -> str:
+    """Normalise message['content'] : chaîne, ou liste de parties texte."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                parts.append(part.get("text", ""))
+            elif isinstance(part, str):
+                parts.append(part)
+        return "".join(parts)
+    return ""
+
+
 def _clean_formatting(text: str) -> str:
     """Retire uniquement d'éventuelles fences markdown (formatage de sortie,
     pas une vérification du contenu arabe)."""
@@ -48,14 +64,23 @@ def diacritize(api_key: str, model: str, text: str) -> str:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": text},
         ],
-        "temperature": 0,
         "max_tokens": min(8192, max(512, len(text) * 3)),
     }
-    data = post_json_with_retry(
-        f"{API_BASE}/chat/completions",
-        headers=auth_headers(api_key),
-        payload=payload,
-        timeout=300,
-    )
-    choice = data["choices"][0]["message"]["content"]
+    if model.startswith("mistral-5"):
+        payload["reasoning_effort"] = "low"
+    else:
+        payload["temperature"] = 0
+
+    url = f"{API_BASE}/chat/completions"
+    headers = auth_headers(api_key)
+    try:
+        data = post_json_with_retry(url, headers=headers, payload=payload, timeout=300)
+    except ApiError as exc:
+        if exc.status_code == 400 and "temperature" in str(exc):
+            payload.pop("temperature", None)
+            payload["reasoning_effort"] = "low"
+            data = post_json_with_retry(url, headers=headers, payload=payload, timeout=300)
+        else:
+            raise
+    choice = _extract_content(data["choices"][0]["message"])
     return _clean_formatting(choice)

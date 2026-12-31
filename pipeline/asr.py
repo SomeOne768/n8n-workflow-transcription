@@ -31,6 +31,8 @@ def transcribe_chunk(
                 "model": model,
                 "language": language,
                 "response_format": "verbose_json",
+                # indispensable pour obtenir les timestamps par segment
+                "timestamp_granularities": "segment",
                 "temperature": "0",
             },
             files={"file": (audio_path.name, fh, "audio/wav")},

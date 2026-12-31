@@ -12,7 +12,9 @@ MAX_RETRIES = 5
 
 
 class ApiError(RuntimeError):
-    pass
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _backoff(attempt: int) -> float:
@@ -20,10 +22,11 @@ def _backoff(attempt: int) -> float:
 
 
 def _handle_response(resp: requests.Response, url: str) -> Any:
-    if resp.status_code >= 400 and resp.status_code < 500 and resp.status_code != 429:
-        raise ApiError(f"HTTP {resp.status_code} sur {url} : {resp.text[:500]}")
     if resp.status_code >= 400:
-        raise ApiError(f"HTTP {resp.status_code} sur {url} : {resp.text[:500]}")
+        raise ApiError(
+            f"HTTP {resp.status_code} sur {url} : {resp.text[:500]}",
+            status_code=resp.status_code,
+        )
     return resp.json()
 
 

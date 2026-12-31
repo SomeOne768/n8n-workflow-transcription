@@ -4,3 +4,9 @@ __pycache__/
 *.pyc
 *.egg-info/
 .venv/
+# never commit source videos or test extracts
+*.mp4
+*.mkv
+*.avi
+*.webm
+*.mov
