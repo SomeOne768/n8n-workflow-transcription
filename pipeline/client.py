@@ -7,7 +7,7 @@ from typing import Any
 
 import requests
 
-API_BASE = "https://api.mistral.ai/v1"
+API_BASE = "https://api.eu.mistral.ai/v1"
 MAX_RETRIES = 5
 
 
