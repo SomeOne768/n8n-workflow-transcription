@@ -1,6 +1,7 @@
-"""Construction du fichier SRT final à partir des segments transcrits."""
+"""Construction / lecture de fichiers SRT à partir des segments transcrits."""
 from __future__ import annotations
 
+import re
 import textwrap
 from typing import Any
 
@@ -46,6 +47,36 @@ def fix_overlaps(entries: list[dict[str, Any]]) -> None:
     for prev, nxt in zip(entries, entries[1:]):
         if prev["end"] > nxt["start"]:
             prev["end"] = nxt["start"]
+
+
+TS_RE = re.compile(
+    r"(\d+):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})"
+)
+
+
+def _parse_ts(h: str, m: str, s: str, ms: str) -> float:
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+
+def parse_srt(content: str) -> list[dict[str, Any]]:
+    """Parse un fichier SRT en liste de {'start', 'end', 'text'} (secondes)."""
+    entries: list[dict[str, Any]] = []
+    for block in re.split(r"\n\s*\n", content.strip()):
+        lines = [ln for ln in block.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        i = 1 if lines[0].strip().isdigit() else 0
+        match = TS_RE.search(lines[i])
+        if not match:
+            continue
+        g = match.groups()
+        entries.append({
+            "start": _parse_ts(*g[:4]),
+            "end": _parse_ts(*g[4:]),
+            "text": " ".join(lines[i + 1:]),
+        })
+    entries.sort(key=lambda e: e["start"])
+    return entries
 
 
 def build_srt(entries: list[dict[str, Any]]) -> str:
